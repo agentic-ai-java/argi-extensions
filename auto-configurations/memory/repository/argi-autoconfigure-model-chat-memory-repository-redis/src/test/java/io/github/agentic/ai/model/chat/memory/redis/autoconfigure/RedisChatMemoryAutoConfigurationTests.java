@@ -17,7 +17,12 @@
 package io.github.agentic.ai.model.chat.memory.redis.autoconfigure;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.ssl.DefaultSslBundleRegistry;
+import org.springframework.boot.ssl.NoSuchSslBundleException;
+import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -33,6 +38,22 @@ class RedisChatMemoryAutoConfigurationTests {
 
 	private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
 		.withConfiguration(AutoConfigurations.of(RedisChatMemoryAutoConfiguration.class));
+
+	@ParameterizedTest
+	@CsvSource({ "jedis,standalone", "jedis,cluster", "lettuce,standalone", "lettuce,cluster",
+			"redisson,standalone", "redisson,cluster" })
+	void unknownSslBundlePreventsStartup(String client, String mode) {
+		this.contextRunner.withBean(SslBundles.class, DefaultSslBundleRegistry::new)
+			.withPropertyValues("argi.chat.memory.repository.redis.client-type=" + client,
+					"argi.chat.memory.repository.redis.mode=" + mode,
+					"argi.chat.memory.repository.redis.cluster.nodes=localhost:7000",
+					"argi.chat.memory.repository.redis.ssl.enabled=true",
+					"argi.chat.memory.repository.redis.ssl.bundle=missing")
+			.run(context -> {
+				assertThat(context).hasFailed();
+				assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(NoSuchSslBundleException.class);
+			});
+	}
 
 	@Test
 	void connectionDetailsBean_isCreatedByDefault() {

@@ -141,13 +141,11 @@ public class LettuceRedisChatMemoryRepository extends BaseRedisChatMemoryReposit
       builder.commandTimeout(Duration.ofMillis(timeout));
       ClientOptions.Builder clientOptions = createClientOptions();
       // apply ssl
-      if (useSsl && StringUtils.hasText(bundle)) {
-        if (sslBundles == null) {
-          throw new IllegalStateException(
-              "spring.ssl configuration is required when use SSL in redis chat memory");
-        }
+      if (useSsl) {
         builder.useSsl();
-        SslBundle sslBundle = sslBundles.getBundle(bundle);
+      }
+      SslBundle sslBundle = resolveCustomSslBundle();
+      if (sslBundle != null) {
         io.lettuce.core.SslOptions.Builder sslOptionsBuilder = io.lettuce.core.SslOptions.builder();
         sslOptionsBuilder.keyManager(sslBundle.getManagers().getKeyManagerFactory());
         sslOptionsBuilder.trustManager(sslBundle.getManagers().getTrustManagerFactory());

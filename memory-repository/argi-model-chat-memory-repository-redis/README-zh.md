@@ -86,6 +86,9 @@ argi:
 ```
 
 ### 配置SSL
+
+设置 `argi.chat.memory.repository.redis.ssl.enabled=true` 即可启用 TLS，默认使用 JVM 的信任配置。需要自定义证书时再指定 SSL bundle。启用 TLS 后，如果找不到指定的 bundle，客户端会报配置错误，不会退回明文连接。这适用于仓库构建的 Jedis、Lettuce 和 Redisson 客户端（单机和集群）；显式传入的 Redisson `Config` 仍使用其自身配置。
+
 ```yaml
 # 基础spring.ssl配置(可选pem或jks配置)，参考spring.ssl原始配置
 spring:

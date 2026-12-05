@@ -137,19 +137,18 @@ public class JedisRedisChatMemoryRepository extends BaseRedisChatMemoryRepositor
 			JedisClientConfiguration.JedisClientConfigurationBuilder builder = JedisClientConfiguration.builder();
 			builder.readTimeout(Duration.ofMillis(timeout)).connectTimeout(Duration.ofMillis(timeout));
 			// apply ssl
-			if (useSsl && StringUtils.hasText(bundle)) {
+			if (useSsl) {
 				JedisClientConfiguration.JedisSslClientConfigurationBuilder sslBuilder = builder.useSsl();
-				if (sslBundles == null) {
-					throw new IllegalStateException(
-							"spring.ssl configuration is required when use SSL in redis chat memory");
-				}
-				SslBundle sslBundle = sslBundles.getBundle(bundle);
-				sslBuilder.sslSocketFactory(sslBundle.createSslContext().getSocketFactory());
-				SslOptions sslOptions = sslBundle.getOptions();
 				SSLParameters sslParameters = new SSLParameters();
-				PropertyMapper map = PropertyMapper.get();
-				map.from(sslOptions.getCiphers()).when(Objects::nonNull).to(sslParameters::setCipherSuites);
-				map.from(sslOptions.getEnabledProtocols()).when(Objects::nonNull).to(sslParameters::setProtocols);
+				sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
+				SslBundle sslBundle = resolveCustomSslBundle();
+				if (sslBundle != null) {
+					sslBuilder.sslSocketFactory(sslBundle.createSslContext().getSocketFactory());
+					SslOptions sslOptions = sslBundle.getOptions();
+					PropertyMapper map = PropertyMapper.get();
+					map.from(sslOptions.getCiphers()).when(Objects::nonNull).to(sslParameters::setCipherSuites);
+					map.from(sslOptions.getEnabledProtocols()).when(Objects::nonNull).to(sslParameters::setProtocols);
+				}
 				sslBuilder.sslParameters(sslParameters);
 			}
 			// apply pool

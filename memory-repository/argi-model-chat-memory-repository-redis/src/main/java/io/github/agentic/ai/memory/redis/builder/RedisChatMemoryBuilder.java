@@ -16,7 +16,9 @@
 package io.github.agentic.ai.memory.redis.builder;
 
 import org.jspecify.annotations.Nullable;
+import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.SslBundles;
+import org.springframework.util.StringUtils;
 
 import java.util.List;
 
@@ -56,6 +58,17 @@ public abstract class RedisChatMemoryBuilder<T extends RedisChatMemoryBuilder<T>
 	protected @Nullable SslBundles sslBundles;
 
 	protected abstract T self();
+
+	/** Resolve custom TLS material only; a TLS connection needs no named bundle. */
+	protected @Nullable SslBundle resolveCustomSslBundle() {
+		if (!useSsl || !StringUtils.hasText(bundle)) {
+			return null;
+		}
+		if (sslBundles == null) {
+			throw new IllegalStateException("No SSL bundle registry available for Redis SSL bundle '" + bundle + "'");
+		}
+		return sslBundles.getBundle(bundle);
+	}
 
 	public T host(String host) {
 		this.host = host;
