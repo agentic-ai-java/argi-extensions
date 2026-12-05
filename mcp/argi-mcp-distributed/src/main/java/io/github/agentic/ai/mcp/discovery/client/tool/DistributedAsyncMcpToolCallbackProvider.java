@@ -19,15 +19,21 @@ package io.github.agentic.ai.mcp.discovery.client.tool;
 import io.github.agentic.ai.mcp.discovery.client.transport.DistributedAsyncMcpClient;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.ai.tool.support.ToolUtils;
 import org.springframework.util.Assert;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
+import reactor.util.retry.Retry;
 
-import java.util.ArrayList;
-import java.util.Iterator;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 import java.util.function.BiPredicate;
 
 /**
@@ -35,51 +41,75 @@ import java.util.function.BiPredicate;
  * @since 2025/10/25
  */
 
-public class DistributedAsyncMcpToolCallbackProvider implements ToolCallbackProvider {
+public class DistributedAsyncMcpToolCallbackProvider implements ToolCallbackProvider, AutoCloseable {
 
-    private final List<DistributedAsyncMcpClient> mcpClients;
+    private static final Logger logger = LoggerFactory.getLogger(DistributedAsyncMcpToolCallbackProvider.class);
+
+    private static final ToolCallback[] EMPTY = new ToolCallback[0];
+
+    private volatile ToolCallback[] snapshot = EMPTY;
+
+    private final Disposable discovery;
 
     private final BiPredicate<McpAsyncClient, McpSchema.Tool> toolFilter;
 
     public DistributedAsyncMcpToolCallbackProvider(BiPredicate<McpAsyncClient, McpSchema.Tool> toolFilter, List<DistributedAsyncMcpClient> mcpClients) {
         Assert.notNull(mcpClients, "mcpClients cannot be null");
         Assert.notNull(toolFilter, "toolFilter cannot be null");
-        this.mcpClients = mcpClients;
         this.toolFilter = toolFilter;
+        this.discovery = Flux.combineLatest(mcpClients.stream().map(this::watchTools).toList(),
+                        lists -> Arrays.stream(lists).flatMap(list -> Arrays.stream((ToolCallback[]) list))
+                                .toArray(ToolCallback[]::new))
+                .subscribe(this::publishSnapshot, error -> logger.warn("MCP tool discovery stopped", error));
     }
 
     public DistributedAsyncMcpToolCallbackProvider(List<DistributedAsyncMcpClient> mcpClients) {
         this((mcpClient, tool) -> true, mcpClients);
     }
 
-	@Override
-	public ToolCallback[] getToolCallbacks() {
-		List<ToolCallback> toolCallbackList = new ArrayList<>();
-		Iterator<DistributedAsyncMcpClient> var2 = this.mcpClients.iterator();
+    private Flux<ToolCallback[]> watchTools(DistributedAsyncMcpClient client) {
+        return client.toolDiscoveryUpdates()
+                .switchMap(available -> available ? loadTools(client) : Mono.just(EMPTY))
+                .startWith(Mono.just(EMPTY));
+    }
 
-		while (var2.hasNext()) {
-			DistributedAsyncMcpClient mcpClient = var2.next();
-			ToolCallback[] toolCallbacks = Objects.requireNonNull(mcpClient.listTools().map((response) -> {
-				return response.tools().stream().filter((tool) -> {
-					return this.toolFilter.test(mcpClient.getMcpAsyncClient(), tool);
-				}).map((tool) -> {
-					return new DistributedAsyncMcpToolCallback(mcpClient, tool);
-				}).toArray((x$0) -> {
-					return new ToolCallback[x$0];
-				});
-			}).block(), "Distributed async MCP tool callbacks must not be null");
-			this.validateToolCallbacks(toolCallbacks);
-			toolCallbackList.addAll(List.of(toolCallbacks));
-		}
+    private Mono<ToolCallback[]> loadTools(DistributedAsyncMcpClient client) {
+        return Mono.defer(client::listTools)
+                        .switchIfEmpty(Mono.error(() -> new IllegalStateException("No MCP tool list returned")))
+                        .map(response -> response.tools().stream()
+                                .filter(tool -> this.toolFilter.test(client.getMcpAsyncClient(), tool))
+                                .map(tool -> new DistributedAsyncMcpToolCallback(client, tool))
+                                .toArray(ToolCallback[]::new))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .retryWhen(Retry.backoff(Long.MAX_VALUE, Duration.ofSeconds(1))
+                                .maxBackoff(Duration.ofMinutes(1))
+                                .doBeforeRetry(retry -> logger.warn("Retrying tool discovery for {}",
+                                        client.getServerName(), retry.failure())));
+    }
 
-		return toolCallbackList.toArray(new ToolCallback[0]);
-	}
-
-    private void validateToolCallbacks(ToolCallback[] toolCallbacks) {
-        List<String> duplicateToolNames = ToolUtils.getDuplicateToolNames(toolCallbacks);
-        if (!duplicateToolNames.isEmpty()) {
-            throw new IllegalStateException(
-                    "Multiple tools with the same name (%s)".formatted(String.join(", ", duplicateToolNames)));
+    private void publishSnapshot(ToolCallback[] callbacks) {
+        try {
+            List<String> duplicates = ToolUtils.getDuplicateToolNames(callbacks);
+            if (duplicates.isEmpty()) {
+                this.snapshot = callbacks;
+            }
+            else {
+                logger.warn("Keeping previous MCP tool snapshot: duplicate tool names {}", duplicates);
+            }
         }
+        catch (RuntimeException error) {
+            logger.warn("Keeping previous MCP tool snapshot: invalid tool definition", error);
+        }
+    }
+
+    /** Returns the last valid snapshot; initially empty until discovery succeeds. */
+    @Override
+    public ToolCallback[] getToolCallbacks() {
+        return this.snapshot.clone();
+    }
+
+    @Override
+    public void close() {
+        this.discovery.dispose();
     }
 }

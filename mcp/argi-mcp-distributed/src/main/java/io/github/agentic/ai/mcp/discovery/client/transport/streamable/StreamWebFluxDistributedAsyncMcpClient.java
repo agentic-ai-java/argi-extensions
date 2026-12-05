@@ -42,7 +42,9 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.util.Assert;
 import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.util.ArrayList;
@@ -63,6 +65,8 @@ public class StreamWebFluxDistributedAsyncMcpClient implements DistributedAsyncM
     private static final Logger logger = LoggerFactory.getLogger(StreamWebFluxDistributedAsyncMcpClient.class);
 
     private final String serverName;
+
+    private final Sinks.Many<Boolean> toolDiscoveryUpdates = Sinks.many().replay().latestOrDefault(false);
 
     private final String version;
 
@@ -121,6 +125,7 @@ public class StreamWebFluxDistributedAsyncMcpClient implements DistributedAsyncM
 		keyToClientMap = new ConcurrentHashMap<>();
 		boolean initialized = initServerEndpoint(serverName, version);
 		if (!initialized) {
+			signalToolDiscovery();
 			logger.info("[Nacos Mcp Async Client] No MCP server endpoint found during init. serverName: {}, version: {}",
 				serverName, version);
 			return keyToClientMap;
@@ -132,6 +137,7 @@ public class StreamWebFluxDistributedAsyncMcpClient implements DistributedAsyncM
 		}
 		logger.info("[Nacos Mcp Async Client] McpSyncClient init, serverName: {}, version: {}, endpoint: {}", serverName,
 				version, currentServerEndpoint);
+		signalToolDiscovery();
 		return keyToClientMap;
 	}
 
@@ -146,9 +152,19 @@ public class StreamWebFluxDistributedAsyncMcpClient implements DistributedAsyncM
             NacosMcpServerEndpoint nacosMcpServerEndpoint = new NacosMcpServerEndpoint(mcpEndpointInfoList, exportPath,
                     protocol, realVersion);
             updateClientList(nacosMcpServerEndpoint);
+            signalToolDiscovery();
         });
         logger.info("[Nacos Mcp Async Client] Subscribe Mcp Server from nacos, serverName: {}, version: {}", serverName,
                 version);
+    }
+
+    @Override
+    public Flux<Boolean> toolDiscoveryUpdates() {
+        return toolDiscoveryUpdates.asFlux();
+    }
+
+    private synchronized void signalToolDiscovery() {
+        toolDiscoveryUpdates.emitNext(!keyToClientMap.isEmpty(), Sinks.EmitFailureHandler.FAIL_FAST);
     }
 
     public McpAsyncClient getMcpAsyncClient() {

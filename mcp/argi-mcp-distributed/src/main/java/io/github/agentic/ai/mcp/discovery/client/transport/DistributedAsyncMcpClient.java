@@ -18,6 +18,7 @@ package io.github.agentic.ai.mcp.discovery.client.transport;
 
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.Map;
@@ -34,6 +35,14 @@ public interface DistributedAsyncMcpClient {
     Mono<McpSchema.CallToolResult> callTool(McpSchema.CallToolRequest callToolRequest);
 
     Mono<McpSchema.ListToolsResult> listTools();
+
+    /**
+     * Emit an initial discovery signal and another after each registry update.
+     * A false signal means all endpoints were removed: clear their tools without fetching.
+     */
+    default Flux<Boolean> toolDiscoveryUpdates() {
+        return Flux.just(true);
+    }
 
     McpAsyncClient getMcpAsyncClient();
 
