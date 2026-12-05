@@ -29,7 +29,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.boot.ssl.SslBundle;
-import org.springframework.boot.ssl.SslManagerBundle;
 import org.springframework.util.Assert;
 import org.springframework.util.StringUtils;
 
@@ -93,18 +92,13 @@ public class RedissonRedisChatMemoryRepository extends BaseRedisChatMemoryReposi
 			}
 			Config config = new Config();
 			config.setCodec(new StringCodec());
+			String scheme = useSsl ? "rediss://" : "redis://";
+			SslBundle sslBundle = resolveCustomSslBundle();
 			if (useCluster) {
 				List<String> clusterNodes = Objects.requireNonNull(nodes, "nodes cannot be null when useCluster is true");
-				List<String> nodesUrl = clusterNodes.stream().map(node -> "redis://" + node).toList();
-				if (useSsl && StringUtils.hasText(bundle)) {
-					if (sslBundles == null) {
-						throw new IllegalStateException(
-								"spring.ssl configuration is required when use SSL in redis chat memory");
-					}
-					SslBundle sslBundle = sslBundles.getBundle(bundle);
-					SslManagerBundle managers = sslBundle.getManagers();
-					config.useClusterServers().setSslTrustManagerFactory(managers.getTrustManagerFactory());
-					nodesUrl = clusterNodes.stream().map(node -> "rediss://" + node).toList();
+				List<String> nodesUrl = clusterNodes.stream().map(node -> scheme + node).toList();
+				if (sslBundle != null) {
+					config.useClusterServers().setSslTrustManagerFactory(sslBundle.getManagers().getTrustManagerFactory());
 				}
 				config.useClusterServers()
 					.addNodeAddress(nodesUrl.toArray(new String[0]))
@@ -119,16 +113,9 @@ public class RedissonRedisChatMemoryRepository extends BaseRedisChatMemoryReposi
 				}
 			}
 			else {
-				String nodeUrl = "redis://" + host + ":" + port;
-				if (useSsl && StringUtils.hasText(bundle)) {
-					if (sslBundles == null) {
-						throw new IllegalStateException(
-								"spring.ssl configuration is required when use SSL in redis chat memory");
-					}
-					SslBundle sslBundle = sslBundles.getBundle(bundle);
-					SslManagerBundle managers = sslBundle.getManagers();
-					config.useSingleServer().setSslTrustManagerFactory(managers.getTrustManagerFactory());
-					nodeUrl = "rediss://" + host + ":" + port;
+				String nodeUrl = scheme + host + ":" + port;
+				if (sslBundle != null) {
+					config.useSingleServer().setSslTrustManagerFactory(sslBundle.getManagers().getTrustManagerFactory());
 				}
 				config.useSingleServer().setAddress(nodeUrl).setConnectionPoolSize(poolSize).setConnectTimeout(timeout).setDatabase(database);
 				if (StringUtils.hasLength(username)) {

@@ -86,6 +86,9 @@ argi:
 ```
 
 ### SSL Configuration
+
+Set `argi.chat.memory.repository.redis.ssl.enabled=true` to use TLS with the JVM's default trust settings. A named SSL bundle is optional: specify one to use custom certificate material. If TLS is enabled and the named bundle cannot be resolved, configuration fails rather than falling back to plaintext. These settings apply to the repository-built Jedis, Lettuce, and Redisson clients in standalone and cluster mode; a supplied Redisson `Config` retains its own settings.
+
 ```yaml
 # Basic spring.ssl configuration (supports either PEM or JKS). Refer to standard Spring SSL configuration for details.
 spring:
