@@ -51,15 +51,14 @@ public class McpRouterWatcher extends AbstractRouterWatcher {
 		}
 		for (String serviceName : serviceNames) {
 			try {
-				mcpServerVectorStore.removeServer(serviceName);
-				// 从服务发现获取服务信息
 				McpServerInfo serverInfo = mcpServiceDiscovery.getService(serviceName);
 				if (serverInfo == null) {
-					logger.warn("No MCP service found for: {}", serviceName);
-					return;
+					// A missing discovery result does not confirm that the service is offline.
+					logger.warn("Skipping refresh for MCP service without a discovery result: {}", serviceName);
+					continue;
 				}
 
-				// 添加到向量存储
+				mcpServerVectorStore.removeServer(serviceName);
 				mcpServerVectorStore.addServer(serverInfo);
 				logger.info("Refreshed MCP service: {}", serviceName);
 			}
