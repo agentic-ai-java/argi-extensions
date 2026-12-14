@@ -30,12 +30,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
-import java.util.HashMap;
 
 /**
  * 基于 Spring AI SimpleVectorStore 的 MCP 服务向量存储实现
@@ -45,134 +46,77 @@ public class SimpleMcpServerVectorStore implements McpServerVectorStore {
 
 	private static final Logger logger = LoggerFactory.getLogger(SimpleMcpServerVectorStore.class);
 
-	private final @Nullable EmbeddingModel embeddingModel;
+	// Serialize writes to both indexes. Exact reads can still use the last successful
+	// document while an embedding is being generated for its replacement.
+	private final Map<String, Document> servers = new ConcurrentHashMap<>();
 
 	private final @Nullable SimpleVectorStore vectorStore;
 
 	@Autowired(required = false)
 	public SimpleMcpServerVectorStore(@Nullable EmbeddingModel embeddingModel) {
-		this.embeddingModel = embeddingModel;
 		if (embeddingModel != null) {
 			this.vectorStore = SimpleVectorStore.builder(embeddingModel).build();
 			logger.info("SimpleMcpServerVectorStore initialized with EmbeddingModel: {}",
 					embeddingModel.getClass().getSimpleName());
 		}
 		else {
-			// 如果没有 EmbeddingModel，创建一个空的 SimpleVectorStore
 			this.vectorStore = null;
-			logger
-				.warn("SimpleMcpServerVectorStore initialized without EmbeddingModel - vector store will be disabled");
+			logger.info("No EmbeddingModel available; only the exact server directory is enabled");
 		}
 	}
 
 	@Override
-	public boolean addServer(McpServerInfo serverInfo) {
+	public synchronized boolean addServer(McpServerInfo serverInfo) {
 		if (serverInfo == null || serverInfo.getName() == null) {
 			logger.warn("Cannot add server: serverInfo is null or name is null");
 			return false;
 		}
 
-		if (vectorStore == null) {
-			logger.warn("Cannot add server '{}': vectorStore is null (no EmbeddingModel available)",
-					serverInfo.getName());
-			return false;
-		}
-
 		try {
-			// 转换为 Document
 			Document document = convertToDocument(serverInfo);
-			logger.debug("Adding server to vector store: {}", serverInfo.getName());
-			vectorStore.add(List.of(document));
-			logger.info("Successfully added server to vector store: {}", serverInfo.getName());
+			if (vectorStore != null) {
+				vectorStore.add(List.of(document));
+			}
+			servers.put(document.getId(), document);
 			return true;
 		}
 		catch (Exception e) {
-			logger.error("Failed to add server to vector store: {}", serverInfo.getName(), e);
+			logger.error("Failed to add server: {}", serverInfo.getName(), e);
 			return false;
 		}
 	}
 
 	@Override
-	public boolean removeServer(String serviceName) {
-		if (vectorStore == null) {
-			logger.warn("Cannot remove server '{}': vectorStore is null", serviceName);
+	public synchronized boolean removeServer(String serviceName) {
+		if (serviceName == null || !servers.containsKey(serviceName)) {
 			return false;
 		}
 
 		try {
-			// 查找对应的文档
-			SearchRequest searchRequest = SearchRequest.builder().query(serviceName).topK(1).build();
-
-			List<Document> documents = vectorStore.similaritySearch(searchRequest);
-			if (!documents.isEmpty()) {
-				Document doc = documents.get(0);
-				if (serviceName.equals(doc.getMetadata().get("serviceName"))) {
-					vectorStore.delete(List.of(doc.getId()));
-					logger.info("Successfully removed server from vector store: {}", serviceName);
-					return true;
-				}
+			if (vectorStore != null) {
+				vectorStore.delete(List.of(serviceName));
 			}
-			logger.warn("Server not found in vector store: {}", serviceName);
-			return false;
+			servers.remove(serviceName);
+			return true;
 		}
 		catch (Exception e) {
-			logger.error("Failed to remove server from vector store: {}", serviceName, e);
+			logger.error("Failed to remove server: {}", serviceName, e);
 			return false;
 		}
 	}
 
 	@Override
 	public @Nullable McpServerInfo getServer(String serviceName) {
-		if (vectorStore == null) {
-			logger.warn("Cannot get server '{}': vectorStore is null", serviceName);
-			return null;
-		}
-
-		try {
-			// 通过服务名搜索
-			SearchRequest searchRequest = SearchRequest.builder().query(serviceName).topK(1).build();
-
-			List<Document> documents = vectorStore.similaritySearch(searchRequest);
-			if (!documents.isEmpty()) {
-				Document doc = documents.get(0);
-				if (serviceName.equals(doc.getMetadata().get("serviceName"))) {
-					return convertFromDocument(doc);
-				}
-			}
-			logger.debug("Server not found in vector store: {}", serviceName);
-			return null;
-		}
-		catch (Exception e) {
-			logger.error("Failed to get server from vector store: {}", serviceName, e);
-			return null;
-		}
+		Document document = serviceName == null ? null : servers.get(serviceName);
+		return document == null ? null : convertFromDocument(document);
 	}
 
 	@Override
 	public List<McpServerInfo> getAllServers() {
-		if (vectorStore == null) {
-			logger.warn("Cannot get all servers: vectorStore is null");
-			return new ArrayList<>();
-		}
-
-		try {
-			// 获取所有文档
-			SearchRequest searchRequest = SearchRequest.builder()
-				.query("") // 空查询获取所有
-				.topK(Integer.MAX_VALUE)
-				.build();
-
-			List<Document> documents = vectorStore.similaritySearch(searchRequest);
-			logger.debug("Found {} documents in vector store", documents.size());
-			return documents.stream()
-				.map(this::convertFromDocument)
-				.filter(Objects::nonNull)
-				.collect(Collectors.toList());
-		}
-		catch (Exception e) {
-			logger.error("Failed to get all servers from vector store", e);
-			return new ArrayList<>();
-		}
+		return servers.values().stream()
+			.map(this::convertFromDocument)
+			.filter(Objects::nonNull)
+			.collect(Collectors.toList());
 	}
 
 	@Override
@@ -324,41 +268,16 @@ public class SimpleMcpServerVectorStore implements McpServerVectorStore {
 
 	@Override
 	public int size() {
-		if (vectorStore == null) {
-			return 0;
-		}
-
-		try {
-			SearchRequest searchRequest = SearchRequest.builder().query(" ").topK(Integer.MAX_VALUE).build();
-
-			List<Document> documents = vectorStore.similaritySearch(searchRequest);
-			logger.debug("Vector store size: {}", documents.size());
-			return documents.size();
-		}
-		catch (Exception e) {
-			logger.error("Failed to get vector store size", e);
-			return 0;
-		}
+		return servers.size();
 	}
 
 	@Override
-	public void clear() {
-		if (vectorStore == null) {
-			logger.warn("Cannot clear vector store: vectorStore is null");
-			return;
-		}
-
+	public synchronized void clear() {
 		try {
-			// 获取所有文档并删除
-			SearchRequest searchRequest = SearchRequest.builder().query(" ").topK(Integer.MAX_VALUE).build();
-
-			List<Document> documents = vectorStore.similaritySearch(searchRequest);
-			List<String> ids = documents.stream().map(Document::getId).collect(Collectors.toList());
-
-			if (!ids.isEmpty()) {
-				vectorStore.delete(ids);
-				logger.info("Cleared {} documents from vector store", ids.size());
+			if (vectorStore != null && !servers.isEmpty()) {
+				vectorStore.delete(List.copyOf(servers.keySet()));
 			}
+			servers.clear();
 		}
 		catch (Exception e) {
 			logger.error("Failed to clear vector store", e);
@@ -410,7 +329,7 @@ public class SimpleMcpServerVectorStore implements McpServerVectorStore {
 				Optional.ofNullable(serverInfo.getVersion()).orElse(""), "endpoint",
 				Optional.ofNullable(serverInfo.getEndpoint()).orElse(""), "enabled",
 				Optional.ofNullable(serverInfo.getEnabled()).orElse(true), "tags",
-				Optional.ofNullable(serverInfo.getTags()).orElse(List.of()), "vectorType", "mcp_service");
+				Optional.ofNullable(serverInfo.getTags()).map(List::copyOf).orElse(List.of()), "vectorType", "mcp_service");
 
 		return new Document(serviceName, textBuilder.toString().trim(), metadata);
 	}
@@ -430,7 +349,7 @@ public class SimpleMcpServerVectorStore implements McpServerVectorStore {
 			List<String> tags = (List<String>) document.getMetadata().get("tags");
 
 			McpServerInfo serverInfo = new McpServerInfo(serviceName, description, protocol, version, endpoint, enabled,
-					tags);
+					new ArrayList<>(tags));
 
 			// 优先使用关键词搜索的分数，如果没有则使用向量搜索的分数
 			Object keywordScore = document.getMetadata().get("keywordScore");
