@@ -15,6 +15,7 @@
  */
 package io.github.agentic.ai.vectorstore.oceanbase;
 
+import org.jspecify.annotations.Nullable;
 import org.springframework.ai.vectorstore.filter.Filter;
 import org.springframework.ai.vectorstore.filter.Filter.Expression;
 import org.springframework.ai.vectorstore.filter.Filter.Group;
@@ -22,20 +23,62 @@ import org.springframework.ai.vectorstore.filter.Filter.Key;
 import org.springframework.ai.vectorstore.filter.converter.AbstractFilterExpressionConverter;
 import org.springframework.util.Assert;
 
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * OceanBase filter expression converter.
  * Converts filter expressions to SQL WHERE clauses, handling metadata fields via JSON_EXTRACT.
  *
+ * <p>Prefer {@link #convertParameterized(Expression)} when executing SQL so JSON paths and
+ * filter values are bound as JDBC parameters across SQL modes (including
+ * {@code NO_BACKSLASH_ESCAPES}).
+ *
  * @author xxsc0529
  */
 public class OceanBaseVectorFilterExpressionConverter extends AbstractFilterExpressionConverter {
 
-	private static final Set<String> TABLE_COLUMNS = Set.of(
-		"id", "embedding", "document", "metadata", "timestamp"
+	private static final Map<String, String> TABLE_COLUMNS = Map.of(
+		"id", "id",
+		"embedding", "embedding",
+		"document", "document",
+		"metadata", "metadata",
+		"timestamp", "timestamp"
 	);
+
+	private static final Pattern SIMPLE_IDENTIFIER = Pattern.compile("\\A[A-Za-z_][A-Za-z0-9_]*\\z");
+
+	private static final Pattern ALLOWED_SEGMENT = Pattern.compile("\\A[\\p{L}\\p{N}_-]+\\z");
+
+	private final ThreadLocal<@Nullable List<Object>> currentParameters = new ThreadLocal<>();
+
+	/**
+	 * Convert a filter expression into a SQL predicate with {@code ?} placeholders for
+	 * metadata JSON paths and filter values.
+	 * @param expression filter expression to convert
+	 * @return parameterized SQL predicate and ordered JDBC parameter values
+	 */
+	public ParameterizedFilter convertParameterized(Expression expression) {
+		Assert.notNull(expression, "Filter expression must not be null");
+		List<Object> parameters = new ArrayList<>();
+		List<Object> previous = this.currentParameters.get();
+		this.currentParameters.set(parameters);
+		try {
+			String sql = convertExpression(expression);
+			return new ParameterizedFilter(sql, List.copyOf(parameters));
+		}
+		finally {
+			if (previous == null) {
+				this.currentParameters.remove();
+			}
+			else {
+				this.currentParameters.set(previous);
+			}
+		}
+	}
 
 	@Override
 	protected void doExpression(Expression expression, StringBuilder context) {
@@ -48,7 +91,7 @@ public class OceanBaseVectorFilterExpressionConverter extends AbstractFilterExpr
 		else {
 			this.convertOperand(expression.left(), context);
 			context.append(getOperationSymbol(expression));
-            Assert.state(expression.right() != null, "expected an expression with a right operand");
+			Assert.state(expression.right() != null, "expected an expression with a right operand");
 			this.convertOperand(expression.right(), context);
 		}
 	}
@@ -61,13 +104,16 @@ public class OceanBaseVectorFilterExpressionConverter extends AbstractFilterExpr
 
 	@SuppressWarnings("unchecked")
 	private void convertToConditions(Expression expression, StringBuilder context) {
-        Assert.state(expression.right() != null, "expected an expression with a right operand");
+		Assert.state(expression.right() != null, "expected an expression with a right operand");
 		Filter.Value right = (Filter.Value) expression.right();
 		Object value = right.value();
 		if (!(value instanceof List)) {
 			throw new IllegalArgumentException("Expected a List, but got: " + value.getClass().getSimpleName());
 		}
 		List<Object> values = (List<Object>) value;
+		if (values.isEmpty()) {
+			throw new IllegalArgumentException("Filter value list must not be empty for " + expression.type());
+		}
 		for (int i = 0; i < values.size(); i++) {
 			this.convertOperand(expression.left(), context);
 			context.append(" = ");
@@ -109,31 +155,81 @@ public class OceanBaseVectorFilterExpressionConverter extends AbstractFilterExpr
 
 	@Override
 	protected void doKey(Key key, StringBuilder context) {
-		String keyName = key.key();
-		if (TABLE_COLUMNS.contains(keyName.toLowerCase())) {
-			context.append(keyName);
+		String keyName = key != null ? key.key() : null;
+		if (keyName == null || keyName.isEmpty()) {
+			throw new IllegalArgumentException("Filter key must not be null or empty");
+		}
+		String tableColumn = TABLE_COLUMNS.get(keyName.toLowerCase(Locale.ROOT));
+		if (tableColumn != null) {
+			context.append(tableColumn);
+			return;
+		}
+		String jsonPath = toJsonPath(keyName);
+		List<Object> parameters = this.currentParameters.get();
+		if (parameters != null) {
+			context.append("JSON_UNQUOTE(JSON_EXTRACT(metadata, ?))");
+			parameters.add(jsonPath);
 		}
 		else {
-			context.append("JSON_UNQUOTE(JSON_EXTRACT(").append("metadata").append(", '$.").append(keyName).append("'))");
+			context.append("JSON_UNQUOTE(JSON_EXTRACT(metadata, '").append(jsonPath).append("'))");
 		}
+	}
+
+	private String toJsonPath(String keyName) {
+		String[] segments = keyName.split("\\.", -1);
+		StringBuilder path = new StringBuilder("$");
+		for (String segment : segments) {
+			if (segment.isEmpty()) {
+				throw new IllegalArgumentException("Invalid metadata filter key: empty path segment");
+			}
+			if (!ALLOWED_SEGMENT.matcher(segment).matches()) {
+				throw new IllegalArgumentException(
+						"Invalid metadata filter key: unsupported character in path segment");
+			}
+			path.append(".");
+			if (SIMPLE_IDENTIFIER.matcher(segment).matches()) {
+				path.append(segment);
+			}
+			else {
+				path.append('"').append(segment).append('"');
+			}
+		}
+		return path.toString();
 	}
 
 	@Override
 	protected void doSingleValue(Object value, StringBuilder context) {
+		List<Object> parameters = this.currentParameters.get();
+		if (parameters != null) {
+			if (value == null) {
+				context.append("NULL");
+			}
+			else if (value instanceof String || value instanceof Number || value instanceof Boolean) {
+				context.append("?");
+				parameters.add(value);
+			}
+			else {
+				context.append("?");
+				parameters.add(value.toString());
+			}
+			return;
+		}
 		if (value == null) {
 			context.append("NULL");
 		}
-		else if (value instanceof String) {
-			String escaped = ((String) value).replace("'", "''");
-			context.append("'").append(escaped).append("'");
+		else if (value instanceof String s) {
+			context.append("'").append(escapeSqlStringLiteral(s)).append("'");
 		}
 		else if (value instanceof Number || value instanceof Boolean) {
 			context.append(value);
 		}
 		else {
-			String escaped = value.toString().replace("'", "''");
-			context.append("'").append(escaped).append("'");
+			context.append("'").append(escapeSqlStringLiteral(value.toString())).append("'");
 		}
+	}
+
+	private String escapeSqlStringLiteral(String value) {
+		return value.replace("\\", "\\\\").replace("'", "''").replace("\0", "\\0");
 	}
 
 	@Override
@@ -144,6 +240,16 @@ public class OceanBaseVectorFilterExpressionConverter extends AbstractFilterExpr
 	@Override
 	protected void doEndGroup(Group group, StringBuilder context) {
 		context.append(")");
+	}
+
+	/**
+	 * Parameterized SQL predicate and ordered values to bind with a
+	 * {@link java.sql.PreparedStatement}.
+	 * @param sql SQL WHERE predicate containing {@code ?} placeholders
+	 * @param parameters ordered non-null JDBC parameter values
+	 */
+	public record ParameterizedFilter(String sql, List<Object> parameters) {
+
 	}
 
 }
