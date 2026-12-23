@@ -87,7 +87,10 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 	private static final String DISTANCE_FUNCTION_COSINE = "cosine_distance";
 	private static final String DISTANCE_FUNCTION_INNER_PRODUCT = "inner_product";
 
-	public final FilterExpressionConverter filterExpressionConverter = new OceanBaseVectorFilterExpressionConverter();
+	private final OceanBaseVectorFilterExpressionConverter oceanBaseFilterExpressionConverter =
+			new OceanBaseVectorFilterExpressionConverter();
+
+	public final FilterExpressionConverter filterExpressionConverter = oceanBaseFilterExpressionConverter;
 
 	private final String tableName;
 	private final Integer defaultTopK;
@@ -414,10 +417,11 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 
 	@Override
 	public void doDelete(Filter.Expression filterExpression) {
-		String nativeFilterExpression = filterExpressionConverter.convertExpression(filterExpression);
-		String sql = String.format("DELETE FROM %s WHERE %s", tableName, nativeFilterExpression);
+		OceanBaseVectorFilterExpressionConverter.ParameterizedFilter filter =
+				this.oceanBaseFilterExpressionConverter.convertParameterized(filterExpression);
+		String sql = String.format("DELETE FROM %s WHERE %s", tableName, filter.sql());
 		logger.info("Executing delete SQL: {}", sql);
-		int deletedRows = executeUpdateWithResult(sql);
+		int deletedRows = executeUpdateWithResult(sql, filter.parameters());
 		logger.info("Deleted {} rows from table {}", deletedRows, tableName);
 	}
 
@@ -439,16 +443,18 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 	}
 
 	private List<Document> doVectorSimilaritySearch(SearchRequest searchRequest) {
+		OceanBaseVectorFilterExpressionConverter.ParameterizedFilter filter =
+				convertFilter(searchRequest.getFilterExpression());
 		boolean indexExists = checkIndexExists(indexName) || hasVectorIndexOnColumn();
 		boolean useApproximateLimit = indexExists;
 
 		try {
-			return executeVectorSimilaritySearch(searchRequest, useApproximateLimit);
+			return executeVectorSimilaritySearch(searchRequest, filter, useApproximateLimit);
 		}
 		catch (Exception e) {
 			if (useApproximateLimit) {
 				logger.info("APPROXIMATE LIMIT failed (index may not exist), retrying with regular LIMIT: {}", e.getMessage());
-				return executeVectorSimilaritySearch(searchRequest, false);
+				return executeVectorSimilaritySearch(searchRequest, filter, false);
 			}
 			logger.error("Failed to perform similarity search", e);
 			throw new RuntimeException("Failed to perform similarity search in OceanBase", e);
@@ -456,9 +462,10 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 	}
 
 
-	private List<Document> executeVectorSimilaritySearch(SearchRequest searchRequest, boolean useApproximateLimit) {
+	private List<Document> executeVectorSimilaritySearch(SearchRequest searchRequest,
+			OceanBaseVectorFilterExpressionConverter.@Nullable ParameterizedFilter filter, boolean useApproximateLimit) {
 		String distanceFunc = getDistanceFunctionName(indexMetricType);
-		StringBuilder sql = buildVectorSimilaritySearchSql(searchRequest, distanceFunc, useApproximateLimit);
+		StringBuilder sql = buildVectorSimilaritySearchSql(searchRequest, filter, distanceFunc, useApproximateLimit);
 
 		List<Document> similarDocuments = new ArrayList<>();
 		try (Connection connection = dataSource.getConnection();
@@ -466,6 +473,7 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 			int paramIndex = 1;
 			String vector = convertQueryToVectorBytes(searchRequest.getQuery());
 			pstmt.setString(paramIndex++, vector);
+			paramIndex = bindFilterParameters(pstmt, paramIndex, filter);
 			if (searchRequest.getSimilarityThreshold() > 0.0) {
 				pstmt.setString(paramIndex++, vector);
 			}
@@ -488,22 +496,23 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 		return similarDocuments;
 	}
 
-	private StringBuilder buildVectorSimilaritySearchSql(SearchRequest searchRequest, String distanceFunc, boolean useApproximateLimit) {
+	private StringBuilder buildVectorSimilaritySearchSql(SearchRequest searchRequest,
+			OceanBaseVectorFilterExpressionConverter.@Nullable ParameterizedFilter filter,
+			String distanceFunc, boolean useApproximateLimit) {
 		StringBuilder sql = new StringBuilder();
 		sql.append("SELECT ").append(ID_FIELD).append(", ").append(EMBEDDING_FIELD).append(", ");
 		sql.append(DOCUMENT_FIELD).append(", ").append(METADATA_FIELD).append(", ").append(TIMESTAMP_FIELD).append(", ");
 		sql.append(distanceFunc).append("(").append(EMBEDDING_FIELD).append(", ?) as distance ");
 		sql.append("FROM ").append(tableName);
 
-		if (searchRequest.getFilterExpression() != null) {
-			String filterExpr = filterExpressionConverter.convertExpression(searchRequest.getFilterExpression());
-			sql.append(" WHERE ").append(filterExpr);
+		if (filter != null) {
+			sql.append(" WHERE ").append(filter.sql());
 		}
 
 		// Add threshold filtering
 		if (searchRequest.getSimilarityThreshold() > 0.0) {
 			double maxDistance = 1 - searchRequest.getSimilarityThreshold();
-			if (searchRequest.getFilterExpression() != null) {
+			if (filter != null) {
 				sql.append(" AND ");
 			} else {
 				sql.append(" WHERE ");
@@ -538,6 +547,8 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 	}
 
 	private List<Document> doFulltextSearch(SearchRequest searchRequest) {
+		OceanBaseVectorFilterExpressionConverter.ParameterizedFilter filter =
+				convertFilter(searchRequest.getFilterExpression());
 		String distanceFunc = getDistanceFunctionName(indexMetricType);
 		StringBuilder sql = new StringBuilder();
 		sql.append("SELECT ").append(ID_FIELD).append(", ").append(EMBEDDING_FIELD).append(", ");
@@ -546,9 +557,8 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 		sql.append("FROM ").append(tableName);
 		sql.append(" WHERE MATCH(").append(DOCUMENT_FIELD).append(") AGAINST(? IN NATURAL LANGUAGE MODE)");
 
-		if (searchRequest.getFilterExpression() != null) {
-			String filterExpr = filterExpressionConverter.convertExpression(searchRequest.getFilterExpression());
-			sql.append(" AND ").append(filterExpr);
+		if (filter != null) {
+			sql.append(" AND ").append(filter.sql());
 		}
 
 		sql.append(" ORDER BY ").append(distanceFunc).append("(").append(EMBEDDING_FIELD).append(", ?) ASC ");
@@ -557,11 +567,13 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 		List<Document> results = new ArrayList<>();
 		try (Connection connection = dataSource.getConnection();
 				PreparedStatement pstmt = connection.prepareStatement(sql.toString())) {
+			int paramIndex = 1;
 			String vector = convertQueryToVectorBytes(searchRequest.getQuery());
-			pstmt.setString(1, vector);
-			pstmt.setString(2, searchRequest.getQuery());
-			pstmt.setString(3, vector);
-			pstmt.setInt(4, searchRequest.getTopK() * 2);
+			pstmt.setString(paramIndex++, vector);
+			pstmt.setString(paramIndex++, searchRequest.getQuery());
+			paramIndex = bindFilterParameters(pstmt, paramIndex, filter);
+			pstmt.setString(paramIndex++, vector);
+			pstmt.setInt(paramIndex, searchRequest.getTopK() * 2);
 
 			ResultSet rs = pstmt.executeQuery();
 			while (rs.next()) {
@@ -667,13 +679,43 @@ public class OceanBaseVectorStore extends AbstractObservationVectorStore impleme
 		return Arrays.toString(this.embeddingModel.embed(query));
 	}
 
-	private void executeUpdate(String sql) {
-		executeUpdateWithResult(sql);
+	private OceanBaseVectorFilterExpressionConverter.@Nullable ParameterizedFilter convertFilter(
+			Filter.@Nullable Expression filterExpression) {
+		if (filterExpression == null) {
+			return null;
+		}
+		return this.oceanBaseFilterExpressionConverter.convertParameterized(filterExpression);
 	}
 
-	private int executeUpdateWithResult(String sql) {
+	private int bindFilterParameters(PreparedStatement pstmt, int startIndex,
+			OceanBaseVectorFilterExpressionConverter.@Nullable ParameterizedFilter filter) throws SQLException {
+		if (filter == null) {
+			return startIndex;
+		}
+		return bindParameters(pstmt, startIndex, filter.parameters());
+	}
+
+	private int bindParameters(PreparedStatement pstmt, int startIndex, List<Object> parameters) throws SQLException {
+		int index = startIndex;
+		for (Object parameter : parameters) {
+			if (parameter instanceof String stringValue) {
+				pstmt.setString(index++, stringValue);
+			}
+			else {
+				pstmt.setObject(index++, parameter);
+			}
+		}
+		return index;
+	}
+
+	private void executeUpdate(String sql) {
+		executeUpdateWithResult(sql, List.of());
+	}
+
+	private int executeUpdateWithResult(String sql, List<Object> parameters) {
 		try (Connection connection = dataSource.getConnection();
 				PreparedStatement pstmt = connection.prepareStatement(sql)) {
+			bindParameters(pstmt, 1, parameters);
 			boolean autoCommit = connection.getAutoCommit();
 			try {
 				if (!autoCommit) {
