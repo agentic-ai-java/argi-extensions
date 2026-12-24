@@ -15,6 +15,8 @@
  */
 package io.github.agentic.ai.graph.persistence.redis;
 
+import io.github.agentic.ai.graph.execution.definition.DefinitionKind;
+import io.github.agentic.ai.graph.execution.definition.DefinitionReference;
 import io.github.agentic.ai.graph.execution.run.RunNamespace;
 import io.github.agentic.ai.graph.execution.run.RunSpec;
 
@@ -47,12 +49,25 @@ final class RedisRunKeys {
 		return result.toString();
 	}
 
-	/** Dedup fingerprint over everything a retry with the same submission key must match. */
+	/**
+	 * Dedup fingerprint over everything a retry with the same submission key must match.
+	 * <p>
+	 * {@link DefinitionKind#GRAPH} runs (schema v1 and v2) preserve the legacy encoding
+	 * so existing Redis records remain valid and equivalent v1/v2 graph retries
+	 * deduplicate. Non-graph definitions prepend a length-prefixed {@code v2} marker and
+	 * definition kind wire name, which cannot collide with the leading 64-character
+	 * SHA-256 {@code inputHash} of the legacy format.
+	 */
 	static String fingerprint(RunSpec spec) {
+		DefinitionReference definition = spec.definition();
 		StringBuilder result = new StringBuilder();
+		if (definition.kind() != DefinitionKind.GRAPH) {
+			append(result, "v2");
+			append(result, definition.kind().wireName());
+		}
 		append(result, spec.inputHash());
-		append(result, spec.graphId());
-		append(result, spec.graphVersion());
+		append(result, definition.id());
+		append(result, definition.version());
 		append(result, spec.context().principal().authority());
 		append(result, spec.context().principal().id());
 		return HexFormat.of().formatHex(sha256(result.toString()));

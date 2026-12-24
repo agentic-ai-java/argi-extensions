@@ -140,7 +140,7 @@ public final class RedisRunStore implements RunStore {
 				}
 				return existing;
 			case RedisRunScripts.C_DEDUP:
-				throw conflict("Submission key already identifies different input, graph or principal");
+				throw conflict("Submission key already identifies different input, definition or principal");
 			case RedisRunScripts.C_RUNID:
 				throw conflict("Run id already exists under a different submission key");
 			case RedisRunScripts.C_RESERVED:

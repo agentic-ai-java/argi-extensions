@@ -25,6 +25,8 @@ import io.github.agentic.ai.graph.execution.ExecutionBudget;
 import io.github.agentic.ai.graph.execution.PrincipalReference;
 import io.github.agentic.ai.graph.execution.TenantReference;
 import io.github.agentic.ai.graph.execution.TrustedExecutionContext;
+import io.github.agentic.ai.graph.execution.definition.DefinitionKind;
+import io.github.agentic.ai.graph.execution.definition.DefinitionReference;
 import io.github.agentic.ai.graph.execution.run.MemoryRunStore;
 import io.github.agentic.ai.graph.execution.run.RunCommit;
 import io.github.agentic.ai.graph.execution.run.RunEntry;
@@ -169,6 +171,68 @@ class RedisRunStoreTest {
 		assertThatThrownBy(() -> storeA.submit(principal, otherPrincipal))
 			.isInstanceOf(RunStoreConflictException.class);
 		assertThat(dump(prefix)).isEqualTo(before);
+	}
+
+	@Test
+	void neutralDefinitionsSupportSubmitReadDedupConflictTenantIsolationAndCorruption() {
+		DefinitionReference graphRef = DefinitionReference.of(DefinitionKind.GRAPH, "shared", "1");
+		DefinitionReference agentRef = DefinitionReference.of(DefinitionKind.AGENT, "shared", "1");
+		DefinitionReference workflowRef = DefinitionReference.of(DefinitionKind.WORKFLOW, "shared", "1");
+		RunPayload input = payload("{\"a\":1}");
+
+		// GRAPH v1 deduplicates with equivalent GRAPH v2 without upgrading the stored record.
+		String graphPrefix = uniquePrefix();
+		RedisRunStore graphStore = store(clientA, graphPrefix, clock);
+		RunSpec graphV1 = RunSpec.from(context("g1"), "app", "session", "key", "shared", "1", input);
+		RunSpec graphV2 = RunSpec.from(context("g2"), "app", "session", "key", graphRef, input);
+		RunSnapshot createdGraph = graphStore.submit(graphV1, context("g1"));
+		assertThat(graphStore.find(graphV1.namespace(), "g1")).contains(createdGraph);
+		assertThat(graphStore.submit(graphV2, context("g2"))).isEqualTo(createdGraph);
+		assertThat(graphStore.submit(graphV2, context("g2")).spec().schemaVersion()).isEqualTo(1);
+		Map<String, String> graphBefore = dump(graphPrefix);
+		RunSpec agentSameKey = RunSpec.from(context("g3"), "app", "session", "key", agentRef, input);
+		RunSpec workflowSameKey = RunSpec.from(context("g4"), "app", "session", "key", workflowRef, input);
+		assertThatThrownBy(() -> graphStore.submit(agentSameKey, context("g3")))
+			.isInstanceOf(RunStoreConflictException.class);
+		assertThatThrownBy(() -> graphStore.submit(workflowSameKey, context("g4")))
+			.isInstanceOf(RunStoreConflictException.class);
+		assertThat(dump(graphPrefix)).isEqualTo(graphBefore);
+
+		// AGENT and WORKFLOW support submit, read, dedup, conflicts, tenant isolation, and corruption detection.
+		for (DefinitionReference ref : List.of(agentRef, workflowRef)) {
+			String prefix = uniquePrefix();
+			RedisRunStore store = store(clientA, prefix, clock);
+			RunSpec spec = RunSpec.from(context("r1"), "app", "session", "key", ref, input);
+			RunSnapshot created = store.submit(spec, context("r1"));
+			assertThat(created.spec().definition()).isEqualTo(ref);
+			assertThat(store.find(spec.namespace(), "r1")).contains(created);
+			assertThat(store.submit(RunSpec.from(context("r2"), "app", "session", "key", ref, input), context("r2")))
+				.isEqualTo(created);
+
+			Map<String, String> before = dump(prefix);
+			DefinitionReference otherKind = ref.kind() == DefinitionKind.AGENT ? workflowRef : agentRef;
+			assertThatThrownBy(() -> store.submit(
+					RunSpec.from(context("r3"), "app", "session", "key", otherKind, input), context("r3")))
+				.isInstanceOf(RunStoreConflictException.class);
+			assertThatThrownBy(() -> store.submit(
+					RunSpec.from(context("r4"), "app", "session", "key", graphRef, input), context("r4")))
+				.isInstanceOf(RunStoreConflictException.class);
+			assertThatThrownBy(() -> store.submit(
+					RunSpec.from(context("r5"), "app", "session", "key", ref, payload("{\"a\":2}")), context("r5")))
+				.isInstanceOf(RunStoreConflictException.class);
+			TrustedExecutionContext otherTenant = context("r1", "other", "user");
+			assertThat(store.find(RunNamespace.from(otherTenant, "app", "session"), "r1")).isEmpty();
+			assertThat(dump(prefix)).isEqualTo(before);
+
+			String runKey = (String) new RedisRunKeys(prefix).runKeys(spec.namespace(), "r1").get(1);
+			hash(runKey).put(RedisRunRecordCodec.FP,
+					RedisRunKeys.fingerprint(RunSpec.from(context("r1"), "app", "session", "key", graphRef, input)));
+			Map<String, String> corruptSnapshot = dump(prefix);
+			assertThatThrownBy(() -> store.find(spec.namespace(), "r1"))
+				.isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("corrupt");
+			assertThat(dump(prefix)).isEqualTo(corruptSnapshot);
+		}
 	}
 
 	@Test
